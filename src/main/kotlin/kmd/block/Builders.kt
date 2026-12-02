@@ -40,6 +40,10 @@ internal sealed class BlockBuilder {
     var lastLineBlank = false
     var startLine = 0
 
+    /** Hloubka zanoření (dokument = 0). */
+    var depth = 0
+        private set
+
     val lastChild: BlockBuilder? get() = children.lastOrNull()
 
     /** Blok přijímá řádky textu (odstavec, kód, tabulka). */
@@ -57,19 +61,29 @@ internal sealed class BlockBuilder {
 
     fun appendChild(child: BlockBuilder) {
         child.parent = this
+        child.depth = depth + 1
         children.add(child)
     }
 
     fun unlink() {
-        parent?.children?.removeIf { it === this }
+        val siblings = parent?.children ?: return
+        siblings.removeAt(indexIn(siblings))
         parent = null
     }
 
     fun insertAfter(sibling: BlockBuilder) {
-        val p = parent ?: error("cannot insert after a detached block")
-        val idx = p.children.indexOfFirst { it === this }
-        sibling.parent = p
-        p.children.add(idx + 1, sibling)
+        val siblings = parent?.children ?: error("cannot insert after a detached block")
+        sibling.parent = parent
+        siblings.add(indexIn(siblings) + 1, sibling)
+    }
+
+    /**
+     * Pozice v seznamu sourozenců. Hledá se od konce: měněný blok je skoro vždy poslední
+     * (právě uzavíraný odstavec), takže je to O(1) i u dokumentu s tisíci bloky.
+     */
+    private fun indexIn(siblings: List<BlockBuilder>): Int {
+        for (i in siblings.indices.reversed()) if (siblings[i] === this) return i
+        error("block is not a child of its parent")
     }
 
     protected fun buildChildren(inline: InlineParser): List<Block> = children.mapNotNull { it.build(inline) }
@@ -199,13 +213,14 @@ internal class ParagraphBuilder : BlockBuilder() {
 
     /** Odebere ze začátku odstavce definice odkazů `[label]: url "title"` a vrátí zbytek. */
     fun extractReferences(p: BlockParser): String {
-        var text = lines.joinToString("\n")
-        while (text.startsWith("[")) {
-            val consumed = p.inline.parseReference(text)
-            if (consumed == 0) break
-            text = text.substring(consumed)
+        val text = lines.joinToString("\n")
+        var start = 0
+        while (start < text.length && text[start] == '[') {
+            val end = p.inline.parseReference(text, start)
+            if (end < 0) break
+            start = end
         }
-        return text
+        return text.substring(start)
     }
 
     override fun finalize(p: BlockParser) {

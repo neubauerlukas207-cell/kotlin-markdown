@@ -24,6 +24,16 @@ class InlineParser(
     private var pos = 0
     private var delimiters: Delimiter? = null
     private var brackets: Bracket? = null
+    private var backtickRuns: Map<Int, IntArray>? = null
+
+    /** Pro `"`, `'` a `(`: pozice, odkud už víme, že titulek nemá uzavření. */
+    private val titleUnclosedFrom = IntArray(TITLE_OPENERS.length)
+
+    private fun setSubject(s: String) {
+        subject = s
+        backtickRuns = null
+        titleUnclosedFrom.fill(Int.MAX_VALUE)
+    }
 
     private class Delimiter(
         val node: MNode,
@@ -49,7 +59,7 @@ class InlineParser(
 
     /** Naparsuje inline obsah a vrátí uzly AST. */
     fun parse(content: String): List<Inline> {
-        subject = content
+        setSubject(content)
         pos = 0
         delimiters = null
         brackets = null
@@ -132,7 +142,47 @@ class InlineParser(
         while (peek() == '`') pos++
         val ticks = pos - start
         val afterOpen = pos
-        var i = pos
+        val closeStart = findBacktickRun(ticks, afterOpen)
+        if (closeStart < 0) {
+            // Bez uzavírací sekvence stejné délky jsou backticky obyčejný text.
+            appendText(block, "`".repeat(ticks))
+            return
+        }
+        var contents = subject.substring(afterOpen, closeStart).replace('\n', ' ')
+        if (contents.length >= 2 &&
+            contents[0] == ' ' &&
+            contents.last() == ' ' &&
+            contents.any { it != ' ' }
+        ) {
+            contents = contents.substring(1, contents.length - 1)
+        }
+        pos = closeStart + ticks
+        block.appendChild(MNode(MNode.Kind.CODE, contents))
+    }
+
+    /**
+     * Najde první úsek backticků délky přesně [length] začínající na pozici [from] nebo dál.
+     * Pozice všech úseků se spočítají jednou za text, takže hledání je i u tisíců
+     * neuzavřených kódů lineární (naivní hledání do konce textu by bylo kvadratické).
+     */
+    private fun findBacktickRun(
+        length: Int,
+        from: Int,
+    ): Int {
+        val index = backtickRuns ?: indexBacktickRuns().also { backtickRuns = it }
+        val starts = index[length] ?: return -1
+        var lo = 0
+        var hi = starts.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (starts[mid] < from) lo = mid + 1 else hi = mid
+        }
+        return if (lo < starts.size) starts[lo] else -1
+    }
+
+    private fun indexBacktickRuns(): Map<Int, IntArray> {
+        val runs = HashMap<Int, MutableList<Int>>()
+        var i = 0
         while (i < subject.length) {
             if (subject[i] != '`') {
                 i++
@@ -140,28 +190,16 @@ class InlineParser(
             }
             val runStart = i
             while (i < subject.length && subject[i] == '`') i++
-            if (i - runStart == ticks) {
-                var contents = subject.substring(afterOpen, runStart).replace('\n', ' ')
-                if (contents.length >= 2 &&
-                    contents[0] == ' ' &&
-                    contents.last() == ' ' &&
-                    contents.any { it != ' ' }
-                ) {
-                    contents = contents.substring(1, contents.length - 1)
-                }
-                pos = i
-                block.appendChild(MNode(MNode.Kind.CODE, contents))
-                return
-            }
+            runs.getOrPut(i - runStart) { mutableListOf() }.add(runStart)
         }
-        // Bez uzavírací sekvence stejné délky jsou backticky obyčejný text.
-        pos = afterOpen
-        appendText(block, "`".repeat(ticks))
+        return runs.mapValues { it.value.toIntArray() }
     }
 
     private fun parseAutolink(block: MNode): Boolean {
-        matchAt(EMAIL_AUTOLINK)?.let {
-            val address = it.substring(1, it.length - 1)
+        val emailEnd = matchEmailAutolink()
+        if (emailEnd > 0) {
+            val address = subject.substring(pos + 1, emailEnd - 1)
+            pos = emailEnd
             block.appendChild(link("mailto:" + Text.normalizeUri(address), address))
             return true
         }
@@ -172,6 +210,32 @@ class InlineParser(
         }
         return false
     }
+
+    /**
+     * E-mailový autolink `<jmeno@domena.cz>`; vrací pozici za `>`, nebo -1. Ručně místo
+     * regexu, protože vnořené kvantifikátory v Javě přetečou zásobník na dlouhé doméně.
+     */
+    private fun matchEmailAutolink(): Int {
+        var i = pos + 1
+        val localStart = i
+        while (i < subject.length && (isAsciiAlnum(subject[i]) || subject[i] in EMAIL_LOCAL_CHARS)) i++
+        if (i == localStart || i >= subject.length || subject[i] != '@') return -1
+        i++
+        while (true) {
+            val labelStart = i
+            while (i < subject.length && (isAsciiAlnum(subject[i]) || subject[i] == '-')) i++
+            val length = i - labelStart
+            if (length !in 1..63 || subject[labelStart] == '-' || subject[i - 1] == '-') return -1
+            if (i >= subject.length) return -1
+            when (subject[i]) {
+                '.' -> i++
+                '>' -> return i + 1
+                else -> return -1
+            }
+        }
+    }
+
+    private fun isAsciiAlnum(c: Char) = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9'
 
     private fun link(
         destination: String,
@@ -278,6 +342,9 @@ class InlineParser(
                 }
                 opener = opener.previous
             }
+
+            // Příliš hluboké zanoření se už nevytvoří, oddělovače zůstanou textem.
+            if (found && opener != null && tooDeep(opener.node.next, closer.node)) found = false
 
             val oldCloser: Delimiter = closer
             if (found && opener != null) {
@@ -399,7 +466,11 @@ class InlineParser(
             val label =
                 when {
                     n > 2 -> subject.substring(beforeLabel + 1, beforeLabel + n - 1)
-                    !opener.bracketAfter -> subject.substring(opener.index, closePos)
+                    !opener.bracketAfter && closePos - opener.index <= MAX_LABEL ->
+                        subject.substring(
+                            opener.index,
+                            closePos,
+                        )
                     else -> null
                 }
             if (n == 0) pos = afterClose
@@ -411,6 +482,7 @@ class InlineParser(
             }
         }
 
+        if (matched && tooDeep(opener.node.next, null)) matched = false
         if (!matched) {
             brackets = opener.previous
             pos = afterClose
@@ -430,6 +502,7 @@ class InlineParser(
         }
         block.appendChild(node)
         processEmphasis(opener.previousDelimiter)
+        node.recomputeDepth()
         brackets = opener.previous
         opener.node.unlink()
 
@@ -441,6 +514,22 @@ class InlineParser(
                 b = b.previous
             }
         }
+    }
+
+    /**
+     * Překročilo by obalení sourozenců od [from] po [until] (bez něj) limit zanoření?
+     * Končí u prvního hlubokého uzlu, takže i opakované kontroly nad dlouhým obsahem jsou levné.
+     */
+    private fun tooDeep(
+        from: MNode?,
+        until: MNode?,
+    ): Boolean {
+        var n = from
+        while (n != null && n !== until) {
+            if (n.depth >= MAX_NESTING) return true
+            n = n.next
+        }
+        return false
     }
 
     private fun skipSpacesAndNewline() {
@@ -458,7 +547,7 @@ class InlineParser(
                 '\\' -> i += if (i + 1 < subject.length) 2 else 1
                 '[' -> return 0
                 ']' -> {
-                    if (i - pos - 1 > 999) return 0
+                    if (i - pos - 1 > MAX_LABEL) return 0
                     val len = i + 1 - pos
                     pos = i + 1
                     return len
@@ -495,6 +584,11 @@ class InlineParser(
                 c == '(' -> {
                     pos++
                     parens++
+                    // Spec dovoluje omezit zanoření závorek; bez limitu by `[a](b` × n bylo kvadratické.
+                    if (parens > MAX_LINK_PARENS) {
+                        pos = start
+                        return null
+                    }
                 }
                 c == ')' -> {
                     if (parens < 1) break
@@ -522,6 +616,9 @@ class InlineParser(
                 '(' -> ')'
                 else -> return null
             }
+        // Už jsme odsud (nebo z dřívější pozice) došli až na konec bez uzavření.
+        val kind = TITLE_OPENERS.indexOf(open)
+        if (pos >= titleUnclosedFrom[kind]) return null
         var i = pos + 1
         while (i < subject.length) {
             val c = subject[i]
@@ -536,24 +633,28 @@ class InlineParser(
                 else -> i++
             }
         }
+        titleUnclosedFrom[kind] = pos
         return null
     }
 
     /**
-     * Zkusí na začátku [s] přečíst definici odkazu a uložit ji. Vrací počet spotřebovaných
-     * znaků (0 = nejde o definici). První definice daného návěští vyhrává.
+     * Zkusí od pozice [start] v [s] přečíst definici odkazu a uložit ji. Vrací pozici za
+     * definicí, nebo -1, pokud tam žádná není. První definice daného návěští vyhrává.
      */
-    fun parseReference(s: String): Int {
-        subject = s
-        pos = 0
+    fun parseReference(
+        s: String,
+        start: Int = 0,
+    ): Int {
+        setSubject(s)
+        pos = start
         val labelLength = parseLinkLabel()
-        if (labelLength == 0) return 0
-        val rawLabel = subject.substring(1, labelLength - 1)
-        if (peek() != ':') return 0
+        if (labelLength == 0) return -1
+        val rawLabel = subject.substring(start + 1, start + labelLength - 1)
+        if (peek() != ':') return -1
         pos++
         skipSpacesAndNewline()
-        val destination = parseLinkDestination() ?: return 0
-        if (destination.isEmpty() && subject[pos - 1] != '>') return 0
+        val destination = parseLinkDestination() ?: return -1
+        if (destination.isEmpty() && subject[pos - 1] != '>') return -1
 
         val beforeTitle = pos
         skipSpacesAndNewline()
@@ -567,10 +668,10 @@ class InlineParser(
             pos = beforeTitle
             atLineEnd = skipToLineEnd()
         }
-        if (!atLineEnd) return 0
+        if (!atLineEnd) return -1
 
         val normalized = Text.normalizeLabel(rawLabel)
-        if (normalized.isEmpty()) return 0
+        if (normalized.isEmpty()) return -1
         references.putIfAbsent(normalized, LinkReference(destination, title))
         return pos
     }
@@ -585,11 +686,15 @@ class InlineParser(
 
     companion object {
         private const val SPECIAL = "\n\\`*_[]!<&"
+
+        /** Nejvyšší povolené zanoření inline uzlů (důraz v důrazu v odkazu …). */
+        const val MAX_NESTING = 100
+
+        /** Návěští odkazu má nejvýš 999 znaků. */
+        private const val MAX_LABEL = 999
         private val URI_AUTOLINK = Pattern.compile("<[A-Za-z][A-Za-z0-9.+-]{1,31}:[^<>\\x00-\\x20]*>")
-        private val EMAIL_AUTOLINK =
-            Pattern.compile(
-                "<[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?" +
-                    "(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*>",
-            )
+        private const val EMAIL_LOCAL_CHARS = ".!#$%&'*+/=?^_`{|}~-"
+        private const val MAX_LINK_PARENS = 32
+        private const val TITLE_OPENERS = "\"'("
     }
 }

@@ -254,7 +254,7 @@ internal class BlockParser {
     // ---- začátky bloků ----
 
     private fun startBlockQuote(container: BlockBuilder): Start {
-        if (indented || peek(nextNonspace) != '>') return Start.NONE
+        if (indented || peek(nextNonspace) != '>' || container.depth >= MAX_NESTING) return Start.NONE
         advanceNextNonspace()
         advanceOffset(1, columns = false)
         if (Text.isSpaceOrTab(peek(offset))) advanceOffset(1, columns = true)
@@ -328,7 +328,7 @@ internal class BlockParser {
     }
 
     private fun startThematicBreak(container: BlockBuilder): Start {
-        if (indented || !THEMATIC_BREAK.matches(rest())) return Start.NONE
+        if (indented || !isThematicBreak(rest())) return Start.NONE
         closeUnmatchedBlocks()
         addChild(ThematicBreakBuilder())
         advanceOffset(line.length - offset, columns = false)
@@ -337,6 +337,7 @@ internal class BlockParser {
 
     private fun startListItem(container: BlockBuilder): Start {
         if (indented && container !is ListBuilder) return Start.NONE
+        if (container.depth + (if (container is ListBuilder) 1 else 2) > MAX_NESTING) return Start.NONE
         val data = parseListMarker(container) ?: return Start.NONE
         closeUnmatchedBlocks()
         val currentTip = tip
@@ -353,6 +354,24 @@ internal class BlockParser {
         closeUnmatchedBlocks()
         addChild(CodeBlockBuilder(fenced = false))
         return Start.LEAF
+    }
+
+    /**
+     * Aspoň tři stejné znaky `*`, `-` nebo `_`, mezi nimi jen mezery a tabulátory.
+     * Ručně místo regexu – skupina s opakováním v Javě rekurzí přeteče na dlouhé řadě hvězdiček.
+     */
+    private fun isThematicBreak(s: String): Boolean {
+        val c = s.firstOrNull() ?: return false
+        if (c != '*' && c != '-' && c != '_') return false
+        var count = 0
+        for (ch in s) {
+            when (ch) {
+                c -> count++
+                ' ', '\t' -> {}
+                else -> return false
+            }
+        }
+        return count >= 3
     }
 
     private fun parseListMarker(container: BlockBuilder): ListData? {
@@ -409,13 +428,18 @@ internal class BlockParser {
     companion object {
         const val EOL = '\n'
         private const val CODE_INDENT = 4
+
+        /**
+         * Nejvyšší hloubka zanoření kontejnerů. Hlubší `>` nebo seznamy se berou jako text –
+         * jinak by patologický vstup (tisíce `>`) přetekl zásobník při rekurzivním průchodu.
+         */
+        const val MAX_NESTING = 100
         private val LINE_BREAK = Regex("\r\n|\r|\n")
         private val ATX_HEADING = Regex("^#{1,6}(?:[ \t]+|$)")
         private val ATX_CLOSING_ONLY = Regex("^[ \t]*#+[ \t]*$")
         private val ATX_CLOSING = Regex("[ \t]+#+[ \t]*$")
         private val OPENING_FENCE = Regex("^`{3,}(?!.*`)|^~{3,}")
         private val SETEXT_UNDERLINE = Regex("^(?:=+|-+)[ \t]*$")
-        private val THEMATIC_BREAK = Regex("^(?:\\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$|^(?:-[ \t]*){3,}$")
         private val BULLET_MARKER = Regex("^[*+-]")
         private val ORDERED_MARKER = Regex("^(\\d{1,9})([.)])")
     }

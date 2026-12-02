@@ -23,6 +23,10 @@ internal class MNode(
     var destination = ""
     var title: String? = null
 
+    /** Hloubka podstromu (list = 0); hlídá se kvůli patologicky zanořenému vstupu. */
+    var depth = 0
+        private set
+
     var parent: MNode? = null
         private set
     var firstChild: MNode? = null
@@ -45,6 +49,11 @@ internal class MNode(
             child.prev = last
         }
         lastChild = child
+        if (child.depth + 1 > depth) depth = child.depth + 1
+    }
+
+    fun recomputeDepth() {
+        depth = children().maxOfOrNull { it.depth + 1 } ?: 0
     }
 
     fun insertAfter(sibling: MNode) {
