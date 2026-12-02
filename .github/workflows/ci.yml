@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Build, testy a ktlint
+        run: ./gradlew build --console=plain
+
+      - name: Souhrn testů
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, xml.etree.ElementTree as ET
+          tests = failures = skipped = 0
+          for f in glob.glob("build/test-results/test/*.xml"):
+              r = ET.parse(f).getroot()
+              tests += int(r.get("tests")); failures += int(r.get("failures")) + int(r.get("errors"))
+              skipped += int(r.get("skipped"))
+          print(f"### Testy: {tests} celkem, {failures} selhalo, {skipped} přeskočeno")
+          PY
+
+      - name: Smoke test CLI
+        run: |
+          set -euo pipefail
+          java -jar build/libs/kmd.jar examples/ukazka.md | tee out.html
+          grep -qF '<h1>Ukázkový dokument</h1>' out.html
+          grep -qF '<th align="center">Vstup</th>' out.html
+          grep -qF '<td align="right"><strong>inline uzly</strong></td>' out.html
+          grep -qF '<li>Druhý krok' out.html
+          grep -qF '<em>důrazem</em>' out.html
+          grep -qF '<pre><code class="language-kotlin">' out.html
+          grep -qF '<a href="https://commonmark.org" title="CommonMark">odkaz</a>' out.html
+          grep -qF 'pokračováním a escapovaným *hvězdičkami*.</p>' out.html
+          grep -qF '&lt;script&gt;alert(1)&lt;/script&gt;' out.html
+          ! grep -qF '<script>' out.html
+          # standardní vstup, celá stránka a výpis stromu
+          echo '*ahoj*' | java -jar build/libs/kmd.jar | grep -qxF '<p><em>ahoj</em></p>'
+          java -jar build/libs/kmd.jar --full -o page.html examples/ukazka.md
+          grep -qF '<title>Ukázkový dokument</title>' page.html
+          java -jar build/libs/kmd.jar --ast examples/ukazka.md | grep -qF 'Table(left, center, right)'
+          # chyby vracejí nenulový kód
+          set +e
+          java -jar build/libs/kmd.jar neexistuje.md; test $? -eq 1 || exit 1
+          java -jar build/libs/kmd.jar --bogus; test $? -eq 2 || exit 1
